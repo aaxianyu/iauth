@@ -133,6 +133,19 @@ jobs:
           name: dev.idroid.ext.appleauth_${{ steps.meta.outputs.version }}
           path: out/*.deb
 
+      - name: Publish updatefix test prerelease
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release == false }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="updatefix-test-${{ github.run_number }}"
+          cp out/payload/usr/lib/TweakInject/AuthCompat.dylib out/AuthCompat.dylib
+          gh release create "$TAG" out/*.deb out/AuthCompat.dylib \
+            --target "${{ github.sha }}" \
+            --title "updateProduct fix test ${{ github.run_number }}" \
+            --notes "Test build for the /up/updateProduct Configurator fallback. Not an official release." \
+            --prerelease
+
       - name: Create or update GitHub Release
         if: steps.meta.outputs.should_publish == 'true'
         env:
