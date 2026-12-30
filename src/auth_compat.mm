@@ -2372,6 +2372,7 @@ static void rewrite_buy_as_redownload(NSMutableURLRequest* req) {
 }
 
 static bool dd_is_buy_path(NSString* path);
+static bool dd_is_update_path(NSString* path);
 static bool dd_is_store_buy_host(NSString* host);
 
 static id rewrite_store_request(id req) {
@@ -2665,6 +2666,7 @@ static char kSynthBuyAssocKey;
 static std::atomic<int64_t> g_last_cfg_boot_ms{0};
 
 static bool dd_is_buy_path(NSString* path);
+static bool dd_is_update_path(NSString* path);
 static void dd_cache_sinf(uint64_t itemId, NSString* bid, NSData* sinf);
 static void dd_cache_sinfs(uint64_t itemId, NSString* bid, NSArray<NSData*>* sinfs);
 static NSArray<NSData*>* dd_extract_sinfs_array(id sinfsObj);
@@ -2674,7 +2676,7 @@ static void dd_extract_buy_context_from_task(id task, uint64_t* itemIdOut, uint6
                                              NSString* __autoreleasing* sfOut,
                                              NSString* __autoreleasing* xtokOut,
                                              NSString* __autoreleasing* cookieOut,
-                                             bool* isFreeOrRedownloadOut);
+                                             bool* isFreeOrRedownloadOut, bool updateContext);
 static bool request_configurator_acquire(uint64_t itemId, uint64_t evid, uint64_t dsid,
                                          NSString* buyHost, NSString* sf, NSString* xtok,
                                          NSString* cookieRaw, bool autoPurchase,
@@ -2892,6 +2894,22 @@ static bool is_empty_buy_response(NSDictionary* pd) {
   return true;
 }
 
+// App updates use /up/updateProduct (SWUPD), not buyProduct. On iDroid Apple answers that
+// native iOS request with a FairPlay failure and no asset, so appstored silently fails the
+// update. Only intercept that failure shape; a successful native update reply is left alone.
+static bool is_update_failure_response(NSDictionary* pd) {
+  if (![pd isKindOfClass:[NSDictionary class]]) return false;
+  for (NSString* key in @[@"songList", @"items"]) {
+    if ([pd[key] isKindOfClass:[NSArray class]] && [(NSArray*)pd[key] count] > 0) return false;
+  }
+  // A dialog (password/policy/sign-in) is appstored's to handle; do not bypass it.
+  if ([pd[@"dialog"] isKindOfClass:[NSDictionary class]]) return false;
+  if (is_sign_in_required_buy_response(pd)) return false;
+  // failureType may be a non-numeric/empty value, so test for the keys, not a numeric code.
+  // customerMessage is localized and must not be the predicate.
+  return pd[@"failureType"] != nil || pd[@"cancel-purchase-batch"] != nil;
+}
+
 // An in-app purchase or a subscription has nothing to download either, and rightly so.
 static bool is_in_app_buy_request(id task) {
   if (![task isKindOfClass:[NSURLSessionTask class]]) return false;
@@ -2920,9 +2938,12 @@ static NSString* iauth_app_text(NSString* english) {
 static id ask_for_configurator_sign_in(id response) {
   if (![response isKindOfClass:[NSDictionary class]]) return response;
   NSDictionary* dialog = ((NSDictionary*)response)[@"dialog"];
-  if (![dialog isKindOfClass:[NSDictionary class]]) return response;
   bool chinese = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
-  NSMutableDictionary* pointer = [dialog mutableCopy];
+  // updateProduct failures carry no dialog at all; synthesize one so the user is not left
+  // with the original silent spinner-stop when only the Configurator session is missing.
+  NSMutableDictionary* pointer = [dialog isKindOfClass:[NSDictionary class]]
+      ? [dialog mutableCopy]
+      : [@{@"defaultButton": @"ok", @"okButtonString": @"OK"} mutableCopy];
   NSString* title = @"Sign In with iAuth";
   NSString* body = @"Open the iAuth app, sign in under “iPhone-only apps”, then download this app again.";
   pointer[@"message"] = iauth_app_text(title) ?: (chinese ? @"需要在 iAuth 中登录" : title);
@@ -3136,9 +3157,10 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
        custMsg ? custMsg.UTF8String : "none",
        dlgSummary.UTF8String ?: "none");
 
-  if (g_is_appstored && dd_is_buy_path(path)) {
+  if (g_is_appstored && (dd_is_buy_path(path) || dd_is_update_path(path))) {
     uint64_t dsid = 0;
-    dd_extract_buy_context_from_task(task, nullptr, nullptr, &dsid, nullptr, nullptr, nullptr, nullptr, nullptr);
+    dd_extract_buy_context_from_task(task, nullptr, nullptr, &dsid, nullptr, nullptr, nullptr,
+                                     nullptr, nullptr, dd_is_update_path(path));
     decodedObj = name_account_in_dialog(decodedObj, dsid);
   }
 
@@ -3197,7 +3219,7 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
       NSString* cookieRaw = nil;
       bool isFreeOrRdl = false;
       dd_extract_buy_context_from_task(task, &itemId, &evid, &dsid, &buyHost, &sf, &xtok,
-                                       &cookieRaw, &isFreeOrRdl);
+                                       &cookieRaw, &isFreeOrRdl, false);
       Class actionClass = objc_getClass("AMSURLAction");
       SEL retrySel = sel_registerName("retryAction");
       if (itemId > 0 && isFreeOrRdl && [(id)actionClass respondsToSelector:retrySel] &&
@@ -3223,7 +3245,7 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
     if (g_is_appstored && dd_is_buy_path(path) && [decodedObj isKindOfClass:[NSDictionary class]]) {
       uint64_t itemId = 0;
       dd_extract_buy_context_from_task(task, &itemId, nullptr, nullptr, nullptr, nullptr, nullptr,
-                                       nullptr, nullptr);
+                                       nullptr, nullptr, false);
       NSDictionary* answer = itemId > 0 ? take_redownload_answer(itemId) : nil;
       if (answer) {
         NSDictionary* reply = answer[@"obj"];
@@ -3241,22 +3263,27 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
       }
     }
 
-    // Route buyProduct through idroid-anisetted's Apple Configurator channel when:
+    // Route a purchase/update through idroid-anisetted's Apple Configurator channel when:
     //   (a) MZBuy under MacAppStore (dt:1) rejects an iOS-only app as "App Not Compatible", OR
     //   (b) MZBuy returns fail=2072 ("Sign-In Required") on a free/redownload purchase AND a
     //       Configurator session is already authenticated (avoids Apple's HTTP 429 on rapid
     //       /auth/v1/native/fast re-auth and directly acquires iOS-only apps in one shot), OR
     //   (c) MZBuy sells the Mac build of an app: the Configurator reply describes the iPhone build, OR
-    //   (d) MZBuy sells an app bundle but lists none of its apps: get them one by one.
-    if (g_is_appstored && dd_is_buy_path(path) &&
+    //   (d) MZBuy sells an app bundle but lists none of its apps: get them one by one, OR
+    //   (e) /up/updateProduct (SWUPD) fails with no asset: the native iOS update channel gets a
+    //       FairPlay failure on iDroid, while the Configurator can acquire the target version.
+    bool isUpdatePath = dd_is_update_path(path);
+    if (g_is_appstored && (dd_is_buy_path(path) || isUpdatePath) &&
         [decodedObj isKindOfClass:[NSDictionary class]]) {
       NSDictionary* decDict = (NSDictionary*)decodedObj;
-      bool isIncompat = is_incompatible_buy_response(decDict);
-      bool isSignInReq = !isIncompat && is_sign_in_required_buy_response(decDict);
-      bool isMacBuild = !isIncompat && !isSignInReq && is_mac_build_buy_response(decDict);
-      bool isEmpty = !isIncompat && !isSignInReq && is_empty_buy_response(decDict) &&
-                     !is_in_app_buy_request(task);
-      if (isIncompat || isSignInReq || isMacBuild || isEmpty) {
+      bool isUpdateFailure = isUpdatePath && is_update_failure_response(decDict);
+      bool isIncompat = !isUpdatePath && is_incompatible_buy_response(decDict);
+      bool isSignInReq = !isUpdatePath && !isIncompat && is_sign_in_required_buy_response(decDict);
+      bool isMacBuild = !isUpdatePath && !isIncompat && !isSignInReq &&
+                        is_mac_build_buy_response(decDict);
+      bool isEmpty = !isUpdatePath && !isIncompat && !isSignInReq &&
+                     is_empty_buy_response(decDict) && !is_in_app_buy_request(task);
+      if (isIncompat || isSignInReq || isMacBuild || isEmpty || isUpdateFailure) {
         uint64_t itemId = 0;
         uint64_t evid = 0;
         uint64_t dsid = 0;
@@ -3266,11 +3293,16 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
         NSString* cookieRaw = nil;
         bool isFreeOrRdl = false;
         dd_extract_buy_context_from_task(task, &itemId, &evid, &dsid, &buyHost, &sf, &xtok,
-                                         &cookieRaw, &isFreeOrRdl);
-        // names the Mac build; the daemon looks up the iPhone one, or a bundle's apps
+                                         &cookieRaw, &isFreeOrRdl, isUpdatePath);
+        // names the Mac build; the daemon looks up the iPhone one, or a bundle's apps.
+        // An update names the target iPhone version in appExtVrsId: keep it.
         if (isMacBuild || isEmpty) evid = 0;
-        if (itemId > 0 && (isIncompat || isMacBuild || isFreeOrRdl)) {
-          const char* reasonTag = isIncompat ? "incompatible" : isMacBuild ? "mac-build"
+        // A paid app's update must not be blocked by isFreeOrRdl: the license is already owned
+        // and ent/download should serve it. autoPurch below stays tied to isFreeOrRdl, so a
+        // paid app is never put through a price-0 purchase if ent/download asks for a license.
+        if (itemId > 0 && (isIncompat || isMacBuild || isUpdateFailure || isFreeOrRdl)) {
+          const char* reasonTag = isUpdateFailure ? "update-fairplay"
+                                : isIncompat ? "incompatible" : isMacBuild ? "mac-build"
                                 : isEmpty ? "empty" : "signin-2072-free";
           bool savedOnly = isSignInReq;
           bool autoPurch = isFreeOrRdl;
@@ -3307,7 +3339,7 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
                 adopt_configurator_reply(taskStrong, synthData, synthDict, itemId, bundleItems.count > 0);
                 NSArray* songs = [synthDict[@"songList"] isKindOfClass:[NSArray class]]
                     ? (NSArray*)synthDict[@"songList"] : nil;
-                logf("Configurator buyProduct fallback OK (%s) item=%llu songs=%lu bytes=%lu",
+                logf("Configurator purchase fallback OK (%s) item=%llu songs=%lu bytes=%lu",
                      reasonTag, static_cast<unsigned long long>(itemId),
                      static_cast<unsigned long>(songs.count),
                      static_cast<unsigned long>(synthData.length));
@@ -3317,7 +3349,7 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
                 }
                 return true;
               }
-              logf("Configurator buyProduct fallback miss (%s) item=%llu err=%s",
+              logf("Configurator purchase fallback miss (%s) item=%llu err=%s",
                    reasonTag, static_cast<unsigned long long>(itemId), cfgErr.UTF8String ?: "unknown");
               sessionMissing = [cfgErr hasPrefix:@"HTTP 401"];
               return false;
@@ -3353,7 +3385,7 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
                 if (acquire()) return;
               }
               id answer = origDecoded;
-              if (isIncompat && configurator_signed_out()) {
+              if ((isIncompat || isUpdateFailure) && configurator_signed_out()) {
                 logf("Configurator session missing: pointing the dialog to the iAuth app");
                 answer = ask_for_configurator_sign_in(origDecoded);
               }
@@ -3368,7 +3400,9 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
       }
     }
 
-    if (g_is_appstored && dd_is_buy_path(path)) dd_fairplay_prefetch(decodedObj);
+    if (g_is_appstored && (dd_is_buy_path(path) || dd_is_update_path(path))) {
+      dd_fairplay_prefetch(decodedObj);
+    }
     if (orig_purchase_proto_handle) orig_purchase_proto_handle(self, _cmd, task, metrics, decodedObj, wrapped);
     return;
   }
@@ -3595,6 +3629,11 @@ static uint64_t g_dd_dsid = 0ULL;
 static NSString* g_dd_buy_guid = nil;
 static NSMutableDictionary<NSString*, NSString*>* g_dd_buy_hdrs = nil;
 static NSDictionary* g_dd_buy_body = nil;
+// Last /up/updateProduct request, kept apart from the buy cache so an update fallback can
+// never pick up a previous download's item/version (or the other way round).
+static NSDictionary* g_dd_update_body = nil;
+static NSString* g_dd_update_cookie_raw = nil;
+static NSString* g_dd_update_xtoken = nil;
 static NSMutableDictionary<NSNumber*, NSData*>* g_dd_sinf_by_item = nil;
 static NSMutableDictionary<NSString*, NSData*>* g_dd_sinf_by_bundle = nil;
 static NSMutableDictionary<NSNumber*, NSArray<NSData*>*>* g_dd_sinfs_by_item = nil;
@@ -3629,6 +3668,10 @@ static bool dd_is_buy_path(NSString* path) {
   return [path isEqualToString:@"/WebObjects/MZBuy.woa/wa/buyProduct"] ||
          [path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"] ||
          [path isEqualToString:@"/buy/v1/confirmBuy"];
+}
+
+static bool dd_is_update_path(NSString* path) {
+  return [path isEqualToString:@"/up/updateProduct"];
 }
 
 static bool dd_is_buy_host(NSString* host) {
@@ -3689,10 +3732,11 @@ static void dd_capture_request(id req) {
   NSString* dsidStr = [ur valueForHTTPHeaderField:@"X-DSID"] ?: [ur valueForHTTPHeaderField:@"X-Dsid"];
   uint64_t dsid = dsidStr.length ? strtoull(dsidStr.UTF8String, nullptr, 10) : 0ULL;
   bool isBuy = dd_is_buy_path(path);
+  bool isUpdate = dd_is_update_path(path);
 
   NSDictionary* parsedBody = nil;
   NSString* bodyGuid = nil;
-  if (isBuy && ur.HTTPBody.length > 0 && ur.HTTPBody.length < 262144) {
+  if ((isBuy || isUpdate) && ur.HTTPBody.length > 0 && ur.HTTPBody.length < 262144) {
     id pl = [NSPropertyListSerialization propertyListWithData:ur.HTTPBody options:0 format:NULL error:nil];
     if ([pl isKindOfClass:[NSDictionary class]]) {
       parsedBody = (NSDictionary*)pl;
@@ -3722,6 +3766,14 @@ static void dd_capture_request(id req) {
       }
       g_dd_buy_hdrs = kept;
     }
+  }
+  if (isUpdate) {
+    // Do not touch g_dd_buy_url/g_dd_buy_ua/g_dd_buy_body: downloaddispatch is not a buy host,
+    // and the update context must stay separate from the download context.
+    NSString* ck = [ur valueForHTTPHeaderField:@"Cookie"];
+    if (ck.length > 0) g_dd_update_cookie_raw = [ck copy];
+    if (xtok.length > 0) g_dd_update_xtoken = [xtok copy];
+    if (parsedBody.count > 0) g_dd_update_body = [parsedBody copy];
   }
   pthread_mutex_unlock(&g_dd_mu);
 }
@@ -3962,7 +4014,7 @@ static void dd_extract_buy_context_from_task(id task, uint64_t* itemIdOut, uint6
                                              NSString* __autoreleasing* sfOut,
                                              NSString* __autoreleasing* xtokOut,
                                              NSString* __autoreleasing* cookieOut,
-                                             bool* isFreeOrRedownloadOut) {
+                                             bool* isFreeOrRedownloadOut, bool updateContext) {
   uint64_t itemId = 0;
   uint64_t evid = 0;
   uint64_t dsid = 0;
@@ -3977,6 +4029,15 @@ static void dd_extract_buy_context_from_task(id task, uint64_t* itemIdOut, uint6
     id pp = pd[@"pricingParameters"];
     if ([pp isKindOfClass:[NSString class]] && [(NSString*)pp isEqualToString:@"STDRDL"]) {
       isFreeOrRdl = true;
+    }
+    // SWUPD alone does not say free vs paid; only trust it with the encoder's recent
+    // isFree flag for this purchase. This gates auto_purchase, never the update fallback.
+    if ([pp isKindOfClass:[NSString class]] && [(NSString*)pp isEqualToString:@"SWUPD"]) {
+      int64_t age = monotonic_ms() - g_dd_last_purchase_free_ms.load(std::memory_order_acquire);
+      if (age >= 0 && age < 30000LL &&
+          g_dd_last_purchase_free.load(std::memory_order_acquire) == 1) {
+        isFreeOrRdl = true;
+      }
     }
     id pr = pd[@"price"];
     if ([pr isKindOfClass:[NSString class]] && [(NSString*)pr isEqualToString:@"0"]) {
@@ -4012,18 +4073,25 @@ static void dd_extract_buy_context_from_task(id task, uint64_t* itemIdOut, uint6
   }
 
   pthread_mutex_lock(&g_dd_mu);
-  if (itemId == 0 && g_dd_buy_body) {
-    itemId = parse_u64_obj(g_dd_buy_body[@"salableAdamId"] ?: g_dd_buy_body[@"adamId"] ?: g_dd_buy_body[@"appAdamId"]);
+  // Updates fall back only to the captured update request, downloads only to the buy cache:
+  // mixing them could acquire the wrong app/version when a task body is no longer readable.
+  NSDictionary* cachedBody = updateContext ? g_dd_update_body : g_dd_buy_body;
+  if (itemId == 0 && cachedBody) {
+    itemId = parse_u64_obj(cachedBody[@"salableAdamId"] ?: cachedBody[@"adamId"] ?:
+                           cachedBody[@"appAdamId"]);
   }
-  if (evid == 0 && g_dd_buy_body) {
-    evid = parse_u64_obj(g_dd_buy_body[@"appExtVrsId"] ?: g_dd_buy_body[@"externalVersionId"]);
+  if (evid == 0 && cachedBody) {
+    evid = parse_u64_obj(cachedBody[@"appExtVrsId"] ?: cachedBody[@"externalVersionId"]);
   }
-  if (!isFreeOrRdl && g_dd_buy_body) check_body_free(g_dd_buy_body);
+  if (!isFreeOrRdl && cachedBody) check_body_free(cachedBody);
   if (dsid == 0) dsid = g_dd_dsid;
   if (!host.length) host = g_dd_buy_host;
   if (!sf.length) sf = g_dd_storefront;
-  if (!xtok.length) xtok = g_dd_buy_xtoken.length ? g_dd_buy_xtoken : g_dd_any_xtoken;
-  if (!cookie.length) cookie = g_dd_buy_cookie_raw;
+  if (!xtok.length) {
+    NSString* cachedXtok = updateContext ? g_dd_update_xtoken : g_dd_buy_xtoken;
+    xtok = cachedXtok.length ? cachedXtok : g_dd_any_xtoken;
+  }
+  if (!cookie.length) cookie = updateContext ? g_dd_update_cookie_raw : g_dd_buy_cookie_raw;
   pthread_mutex_unlock(&g_dd_mu);
 
   if (!isFreeOrRdl) {
