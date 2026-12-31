@@ -69,6 +69,12 @@ constexpr int kIdentitySchemaVersion = 2;
 
 constexpr const char* kClientInfoGsa =
     "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+// GrandSlam provisioning must carry a coherent Xcode app identity and the same Mac serial sent
+// at sign-in; otherwise freshly provisioned identities can be refused during GsService2 init.
+constexpr const char* kGsaClientAppName = "Xcode";
+constexpr const char* kGsaClientBundleId = "com.apple.dt.Xcode";
+constexpr const char* kGsaAppInfo = "com.apple.gs.xcode.auth";
+constexpr const char* kGsaXcodeVersion = "27.0 (27A5218g)";
 constexpr const char* kProvUserAgent =
     "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0";
 constexpr const char* kStoreProvUserAgent =
@@ -1800,10 +1806,15 @@ class AuthState {
     return @{
       @"User-Agent": [NSString stringWithUTF8String:kProvUserAgent],
       @"Content-Type": @"application/x-www-form-urlencoded",
+      @"Accept": @"text/x-xml-plist",
       @"X-Mme-Device-Id": [NSString stringWithUTF8String:device_id_.c_str()],
       @"X-Apple-I-MD-LU": [NSString stringWithUTF8String:local_user_hash_.c_str()],
       @"X-MMe-Client-Info": [NSString stringWithUTF8String:kClientInfoGsa],
-      @"X-Apple-Client-App-Name": @"Setup",
+      @"X-Apple-Client-App-Name": [NSString stringWithUTF8String:kGsaClientAppName],
+      @"X-Apple-I-Client-Bundle-Id": [NSString stringWithUTF8String:kGsaClientBundleId],
+      @"X-Apple-App-Info": [NSString stringWithUTF8String:kGsaAppInfo],
+      @"X-Xcode-Version": [NSString stringWithUTF8String:kGsaXcodeVersion],
+      @"X-Apple-I-SRL-NO": [NSString stringWithUTF8String:serial_number_.c_str()],
       @"X-Apple-I-Client-Time": [NSString stringWithUTF8String:ctime.c_str()],
       @"X-Apple-I-TimeZone": @"UTC",
       @"X-Apple-Locale": @"en_US",
