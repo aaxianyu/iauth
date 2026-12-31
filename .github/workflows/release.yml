@@ -2,6 +2,8 @@ name: Build & Release
 
 on:
   push:
+    branches:
+      - "fix/update-product"
     tags:
       - "v*"
   workflow_dispatch:
@@ -134,7 +136,7 @@ jobs:
           path: out/*.deb
 
       - name: Publish updatefix test prerelease
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release == false }}
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish_release == false) || (github.event_name == 'push' && github.ref_type == 'branch') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
