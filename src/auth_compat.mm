@@ -3298,8 +3298,11 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
     NSString* updPath = pathCopy;
     NSArray* updSongs = [decodedObj isKindOfClass:[NSDictionary class]]
         ? ((NSDictionary*)decodedObj)[@"songList"] : nil;
-    if (g_is_appstored && [updPath isEqualToString:@"/up/updateProduct"] &&
+    bool isRestorePath = [updPath isEqualToString:@"/contentRestore"];
+    if (g_is_appstored &&
+        ([updPath isEqualToString:@"/up/updateProduct"] || isRestorePath) &&
         [decodedObj isKindOfClass:[NSDictionary class]] &&
+        !is_sign_in_required_buy_response((NSDictionary*)decodedObj) &&
         !([updSongs isKindOfClass:[NSArray class]] && updSongs.count > 0)) {
       uint64_t itemId = 0;
       uint64_t dsid = 0;
@@ -3308,8 +3311,13 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
       NSString* cookieRaw = nil;
       dd_extract_buy_context_from_task(task, &itemId, nullptr, &dsid, nullptr, &sf, &xtok,
                                        &cookieRaw, nullptr);
+      if (itemId == 0) {
+        logf("%s failed but no itemId in request body; keys=[%s]",
+             isRestorePath ? "contentRestore" : "updateProduct",
+             keys.UTF8String ?: "none");
+      }
       if (itemId > 0 && orig_purchase_proto_handle) {
-        logf("updateProduct failed item=%llu -> Configurator acquire", static_cast<unsigned long long>(itemId));
+        logf("%s failed item=%llu -> Configurator acquire", isRestorePath ? "contentRestore" : "updateProduct", static_cast<unsigned long long>(itemId));
         id selfStrong = self;
         id taskStrong = task;
         id metricsStrong = metrics;
@@ -3326,13 +3334,14 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
               adopt_configurator_reply(taskStrong, synthData, synthDict, itemId, false);
               NSArray* songs = [synthDict[@"songList"] isKindOfClass:[NSArray class]]
                   ? (NSArray*)synthDict[@"songList"] : nil;
-              logf("updateProduct Configurator fallback OK item=%llu songs=%lu bytes=%lu",
+              logf("Configurator fallback OK path=%s item=%llu songs=%lu bytes=%lu",
+                   isRestorePath ? "contentRestore" : "updateProduct",
                    static_cast<unsigned long long>(itemId), static_cast<unsigned long>(songs.count),
                    static_cast<unsigned long>(synthData.length));
               dd_fairplay_prefetch(synthDict);
               orig_purchase_proto_handle(selfStrong, _cmd, taskStrong, metricsStrong, synthDict, wrapped);
             } else {
-              logf("updateProduct Configurator fallback miss item=%llu", static_cast<unsigned long long>(itemId));
+              logf("Configurator fallback miss path=%s item=%llu", isRestorePath ? "contentRestore" : "updateProduct", static_cast<unsigned long long>(itemId));
               orig_purchase_proto_handle(selfStrong, _cmd, taskStrong, metricsStrong,
                                          synthDict ?: origDecoded, wrapped);
             }
@@ -4160,8 +4169,30 @@ static void dd_extract_buy_context_from_task(id task, uint64_t* itemIdOut, uint6
         id pl = [NSPropertyListSerialization propertyListWithData:bd options:0 format:NULL error:nil];
         if ([pl isKindOfClass:[NSDictionary class]]) {
           NSDictionary* pd = (NSDictionary*)pl;
-          itemId = parse_u64_obj(pd[@"salableAdamId"] ?: pd[@"adamId"] ?: pd[@"appAdamId"]);
-          evid = parse_u64_obj(pd[@"appExtVrsId"] ?: pd[@"externalVersionId"]);
+          itemId = parse_u64_obj(pd[@"salableAdamId"] ?: pd[@"adamId"] ?: pd[@"appAdamId"] ?:
+                                 pd[@"itemId"] ?: pd[@"item-id"]);
+          evid = parse_u64_obj(pd[@"appExtVrsId"] ?: pd[@"externalVersionId"] ?:
+                               pd[@"softwareVersionExternalIdentifier"]);
+          if (itemId == 0) {
+            // /contentRestore may nest the app in an items/adamIds array.
+            for (NSString* k in @[ @"items", @"adamIds", @"songs", @"apps" ]) {
+              id arr = pd[k];
+              if (![arr isKindOfClass:[NSArray class]] || ((NSArray*)arr).count == 0) continue;
+              id first = ((NSArray*)arr)[0];
+              if ([first isKindOfClass:[NSDictionary class]]) {
+                NSDictionary* fd = (NSDictionary*)first;
+                itemId = parse_u64_obj(fd[@"salableAdamId"] ?: fd[@"adamId"] ?: fd[@"appAdamId"] ?:
+                                       fd[@"itemId"] ?: fd[@"item-id"]);
+                if (evid == 0) {
+                  evid = parse_u64_obj(fd[@"appExtVrsId"] ?: fd[@"externalVersionId"] ?:
+                                       fd[@"softwareVersionExternalIdentifier"]);
+                }
+              } else {
+                itemId = parse_u64_obj(first);
+              }
+              if (itemId > 0) break;
+            }
+          }
           check_body_free(pd);
         }
       }
